@@ -1367,23 +1367,31 @@ NTSTATUS WINAPI NtQueryInformationProcess( HANDLE handle, PROCESSINFOCLASS class
         break;
 
     case ProcessHandleCount:
-        if (size >= 4)
+        if (size != sizeof(ULONG) && size != 2 * sizeof(ULONG))
+            return STATUS_INFO_LENGTH_MISMATCH;
+
+        SERVER_START_REQ(get_process_handle_count)
         {
-            if (!info) ret = STATUS_ACCESS_VIOLATION;
-            else if (!handle) ret = STATUS_INVALID_HANDLE;
-            else
+            req->handle = wine_server_obj_handle( handle );
+
+            if (!(ret = wine_server_call( req )))
             {
-                FIXME( "ProcessHandleCount (%p,%p,0x%08x,%p) stub\n", handle, info, size, ret_len );
-                memset(info, 0, 4);
-                len = 4;
+                if (!info)
+                    ret = STATUS_ACCESS_VIOLATION;
+                else
+                {
+                    ((ULONG *)info)[0] = reply->count;
+
+                    if (size == 2 * sizeof(ULONG))
+                        ((ULONG *)info)[1] = reply->count;
+                }
             }
-            if (size > 4) ret = STATUS_INFO_LENGTH_MISMATCH;
         }
-        else
-        {
-            len = 4;
-            ret = STATUS_INFO_LENGTH_MISMATCH;
-        }
+        SERVER_END_REQ;
+
+        if (ret) return ret;
+
+        len = sizeof(ULONG);
         break;
 
     case ProcessHandleTable:
