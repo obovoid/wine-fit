@@ -1322,6 +1322,18 @@ struct get_process_info_reply
 };
 
 
+struct get_process_handle_count_request
+{
+    struct request_header __header;
+    obj_handle_t handle;
+};
+struct get_process_handle_count_reply
+{
+    struct reply_header __header;
+    unsigned int count;
+    char __pad_12[4];
+};
+
 
 struct get_process_debug_info_request
 {
@@ -6281,6 +6293,7 @@ enum request
     REQ_terminate_process,
     REQ_terminate_thread,
     REQ_get_process_info,
+    REQ_get_process_handle_count,
     REQ_get_process_debug_info,
     REQ_get_process_image_name,
     REQ_get_process_vm_counters,
@@ -6595,6 +6608,7 @@ union generic_request
     struct terminate_process_request terminate_process_request;
     struct terminate_thread_request terminate_thread_request;
     struct get_process_info_request get_process_info_request;
+    struct get_process_handle_count_request get_process_handle_count_request;
     struct get_process_debug_info_request get_process_debug_info_request;
     struct get_process_image_name_request get_process_image_name_request;
     struct get_process_vm_counters_request get_process_vm_counters_request;
@@ -6907,6 +6921,7 @@ union generic_reply
     struct terminate_process_reply terminate_process_reply;
     struct terminate_thread_reply terminate_thread_reply;
     struct get_process_info_reply get_process_info_reply;
+    struct get_process_handle_count_reply get_process_handle_count_reply;
     struct get_process_debug_info_reply get_process_debug_info_reply;
     struct get_process_image_name_reply get_process_image_name_reply;
     struct get_process_vm_counters_reply get_process_vm_counters_reply;
@@ -7206,6 +7221,6 @@ union generic_reply
     struct alpc_create_port_reply alpc_create_port_reply;
 };
 
-#define SERVER_PROTOCOL_VERSION 993
+#define SERVER_PROTOCOL_VERSION 994
 
 #endif /* __WINE_WINE_SERVER_PROTOCOL_H */

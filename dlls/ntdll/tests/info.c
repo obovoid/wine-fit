@@ -2329,6 +2329,66 @@ static void test_query_process_priority(void)
     ok(ret, "Failed to reset priority class: %lu\n", GetLastError());
 }
 
+
+static void test_query_process_handlecount_access(void)
+{
+    static const struct
+    {
+        DWORD access;
+        NTSTATUS expected;
+    }
+    tests[] =
+    {
+        { PROCESS_ALL_ACCESS, STATUS_SUCCESS },
+        { PROCESS_QUERY_INFORMATION, STATUS_SUCCESS },
+        { PROCESS_QUERY_LIMITED_INFORMATION, STATUS_SUCCESS },
+        { SYNCHRONIZE, STATUS_ACCESS_DENIED },
+        { PROCESS_VM_READ, STATUS_ACCESS_DENIED },
+    };
+
+    HANDLE process;
+    DWORD count;
+    ULONG length;
+    NTSTATUS status;
+    unsigned int i;
+
+    for (i = 0; i < ARRAY_SIZE(tests); i++)
+    {
+        process = OpenProcess(tests[i].access, FALSE,
+                              GetCurrentProcessId());
+
+        ok(!!process, "OpenProcess with access %#lx failed: %lu\n",
+           tests[i].access, GetLastError());
+
+        if (!process) continue;
+
+        count = 0xdeadbeef;
+        length = 0xdeadbeef;
+
+        status = NtQueryInformationProcess(
+            process, ProcessHandleCount,
+            &count, sizeof(count), &length);
+
+        ok(status == tests[i].expected,
+           "Access %#lx: expected status %#lx, got %#lx\n",
+           tests[i].access, tests[i].expected, status);
+
+        if (!status)
+        {
+            ok(count > 0, "Expected some handles\n");
+            ok(length == sizeof(count),
+               "Unexpected length %lu\n", length);
+        }
+        else if (status == STATUS_ACCESS_DENIED)
+            {
+                ok(count == 0xdeadbeef, "Output buffer modified: %#lx\n", count);
+                ok(length == 0xdeadbeef, "Output length modified: %#lx\n", length);
+            }
+
+        CloseHandle(process);
+    }
+}
+
 static void test_query_process_handlecount(void)
 {
     NTSTATUS status;
@@ -2336,6 +2396,10 @@ static void test_query_process_handlecount(void)
     DWORD handlecount;
     BYTE buffer[2 * sizeof(DWORD)];
     HANDLE process;
+    HANDLE events[10];
+    DWORD initial_count, current_count;
+    unsigned int i, created;
+    BOOL ret;
 
     status = NtQueryInformationProcess(NULL, ProcessHandleCount, NULL, sizeof(handlecount), NULL);
     ok( status == STATUS_ACCESS_VIOLATION || status == STATUS_INVALID_HANDLE,
@@ -2359,18 +2423,80 @@ static void test_query_process_handlecount(void)
     status = NtQueryInformationProcess( process, ProcessHandleCount, &handlecount, sizeof(handlecount), &ReturnLength);
     ok( status == STATUS_SUCCESS, "Expected STATUS_SUCCESS, got %08lx\n", status);
     ok( sizeof(handlecount) == ReturnLength, "Inconsistent length %ld\n", ReturnLength);
-    CloseHandle(process);
+
+    if (process != GetCurrentProcess())
+        CloseHandle(process);
 
     status = NtQueryInformationProcess( GetCurrentProcess(), ProcessHandleCount, buffer, sizeof(buffer), &ReturnLength);
     ok( status == STATUS_INFO_LENGTH_MISMATCH || status == STATUS_SUCCESS,
         "Expected STATUS_INFO_LENGTH_MISMATCH or STATUS_SUCCESS, got %08lx\n", status);
     ok( sizeof(handlecount) == ReturnLength, "Inconsistent length %ld\n", ReturnLength);
 
-    /* Check if we have some return values */
-    if (winetest_debug > 1) trace("HandleCount : %ld\n", handlecount);
-    todo_wine
+    /* Query the initial handle count. */
+    status = NtQueryInformationProcess(GetCurrentProcess(), ProcessHandleCount,
+                                       &initial_count, sizeof(initial_count), NULL);
+    ok(status == STATUS_SUCCESS, "Got status %08lx\n", status);
+    if (status) return;
+
+    ok(initial_count > 0, "Expected some handles, got 0\n");
+
+    /* Allocate additional handles. */
+    for (created = 0; created < ARRAY_SIZE(events); created++)
     {
-        ok( handlecount > 0, "Expected some handles, got 0\n");
+        events[created] = CreateEventW(NULL, FALSE, FALSE, NULL);
+        ok(!!events[created], "Failed to create event: %lu\n", GetLastError());
+        if (!events[created]) break;
+    }
+
+    /* Verify that the handle count increased. */
+    status = NtQueryInformationProcess(GetCurrentProcess(), ProcessHandleCount,
+                                       &current_count, sizeof(current_count), NULL);
+    ok(status == STATUS_SUCCESS, "Got status %08lx\n", status);
+
+    if (!status)
+    {
+        ok(current_count == initial_count + created,
+           "Expected %lu handles, got %lu\n",
+           initial_count + created, current_count);
+    }
+
+    /* Release the allocated handles. */
+    for (i = 0; i < created; i++)
+    {
+        ret = CloseHandle(events[i]);
+        ok(ret, "Failed to close event: %lu\n", GetLastError());
+    }
+
+    {
+        ULONG counts[2], length;
+
+        counts[0] = counts[1] = length = 0xdeadbeef;
+
+        status = NtQueryInformationProcess(GetCurrentProcess(), ProcessHandleCount,
+                                        counts, sizeof(counts), &length);
+
+        ok(status == STATUS_SUCCESS, "Unexpected status %#lx\n", status);
+
+        if (!status)
+        {
+            ok(length == sizeof(ULONG), "Unexpected length %lu\n", length);
+            ok(counts[0] == initial_count,
+            "Expected %lu handles, got %lu\n", initial_count, counts[0]);
+            ok(counts[1] == counts[0],
+            "Unexpected handle counts %lu, %lu\n", counts[0], counts[1]);
+        }
+    }
+
+    /* Verify that the original handle count was restored. */
+    status = NtQueryInformationProcess(GetCurrentProcess(), ProcessHandleCount,
+                                       &current_count, sizeof(current_count), NULL);
+    ok(status == STATUS_SUCCESS, "Got status %08lx\n", status);
+
+    if (!status)
+    {
+        ok(current_count == initial_count,
+           "Expected %lu handles, got %lu\n",
+           initial_count, current_count);
     }
 }
 
@@ -4674,6 +4800,104 @@ static void test_process_parameters_flags( int argc, char **argv )
     RegDeleteKeyA( HKEY_LOCAL_MACHINE, keyname );
 }
 
+static void test_query_process_handlecount_errors(void)
+{
+    static const ULONG sizes[] =
+    {
+        0, 1, 2, 3, 4, 5, 6, 7, 8, 12, 16
+    };
+    static const NTSTATUS expected_status[] =
+    {
+        STATUS_SUCCESS,
+        STATUS_ACCESS_DENIED,
+        STATUS_INVALID_HANDLE,
+        STATUS_OBJECT_TYPE_MISMATCH
+    };
+
+    HANDLE handles[4];
+    ULONG buffer[4], length;
+    NTSTATUS status, expected;
+    unsigned int i, j, k;
+
+    handles[0] = GetCurrentProcess();
+    handles[1] = OpenProcess(SYNCHRONIZE, FALSE, GetCurrentProcessId());
+    handles[2] = NULL;
+    handles[3] = CreateEventW(NULL, FALSE, FALSE, NULL);
+
+    for (i = 0; i < ARRAY_SIZE(handles); i++)
+    {
+        if (i != 2)
+        {
+            ok(!!handles[i], "Failed to create handle %u\n", i);
+            if (!handles[i]) continue;
+        }
+
+        for (j = 0; j < ARRAY_SIZE(sizes); j++)
+        {
+            for (k = 0; k < 2; k++)
+            {
+                buffer[0] = 0xdeadbeef;
+                buffer[1] = 0xdeadbeef;
+                buffer[2] = 0xdeadbeef;
+                buffer[3] = 0xdeadbeef;
+                length = 0xdeadbeef;
+
+                if (sizes[j] != sizeof(ULONG) &&
+                    sizes[j] != 2 * sizeof(ULONG))
+                    expected = STATUS_INFO_LENGTH_MISMATCH;
+                else if (i == 0 && k)
+                    expected = STATUS_ACCESS_VIOLATION;
+                else
+                    expected = expected_status[i];
+
+                status = NtQueryInformationProcess(
+                    handles[i], ProcessHandleCount,
+                    k ? NULL : buffer, sizes[j], &length);
+
+                ok(status == expected,
+                   "Handle %u, size %lu, null buffer %u: "
+                   "expected %#lx, got %#lx\n",
+                   i, sizes[j], k, expected, status);
+
+                if (expected == STATUS_SUCCESS)
+                {
+                    ok(length == sizeof(ULONG),
+                       "Unexpected length %lu\n", length);
+
+                    ok(buffer[0] && buffer[0] != 0xdeadbeef,
+                       "Unexpected count %#lx\n", buffer[0]);
+
+                    if (sizes[j] == 2 * sizeof(ULONG))
+                        ok(buffer[1] == buffer[0],
+                           "Expected count %lu, got %lu\n",
+                           buffer[0], buffer[1]);
+                    else
+                        ok(buffer[1] == 0xdeadbeef,
+                           "Second ULONG modified: %#lx\n", buffer[1]);
+                }
+                else
+                {
+                    ok(length == 0xdeadbeef,
+                       "Return length modified: %#lx\n", length);
+
+                    ok(buffer[0] == 0xdeadbeef,
+                       "First ULONG modified: %#lx\n", buffer[0]);
+
+                    ok(buffer[1] == 0xdeadbeef,
+                       "Second ULONG modified: %#lx\n", buffer[1]);
+                }
+
+                ok(buffer[2] == 0xdeadbeef &&
+                   buffer[3] == 0xdeadbeef,
+                   "Unexpected buffer modification\n");
+            }
+        }
+    }
+
+    if (handles[1]) CloseHandle(handles[1]);
+    if (handles[3]) CloseHandle(handles[3]);
+}
+
 START_TEST(info)
 {
     char **argv;
@@ -4725,6 +4949,8 @@ START_TEST(info)
     test_query_process_debug_port_custom_dacl(argc, argv);
     test_query_process_priority();
     test_query_process_handlecount();
+    test_query_process_handlecount_access();
+    test_query_process_handlecount_errors();
     test_query_process_wow64();
     test_query_process_image_file_name();
     test_query_process_debug_object_handle(argc, argv);

@@ -856,6 +856,22 @@ static int enum_handles( struct process *process, void *user )
     return 0;
 }
 
+DECL_HANDLER(get_process_handle_count)
+{
+    struct process *process;
+    struct enum_handle_info info;
+
+    if (!(process = get_process_from_handle( req->handle, PROCESS_QUERY_LIMITED_INFORMATION ))) return;
+
+    info.handle = NULL;
+    info.count = 0;
+
+    enum_handles( process, &info );
+    reply->count = info.count;
+
+    release_object( process );
+}
+
 DECL_HANDLER(get_system_handles)
 {
     struct enum_handle_info info;

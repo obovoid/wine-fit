@@ -1274,6 +1274,12 @@ typedef volatile struct
     VARARG(image,pe_image_info);   /* image info for main exe */
 @END
 
+/* Retrieve the number of handles of a process */
+@REQ(get_process_handle_count)
+    obj_handle_t handle;           /* process handle */
+@REPLY
+    unsigned int count;            /* number of open handles */
+@END
 
 /* Retrieve debug information about a process */
 @REQ(get_process_debug_info)
