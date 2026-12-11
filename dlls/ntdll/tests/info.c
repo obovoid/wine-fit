@@ -4898,6 +4898,747 @@ static void test_query_process_handlecount_errors(void)
     if (handles[3]) CloseHandle(handles[3]);
 }
 
+
+static void test_query_process_handletable(void)
+{
+    HANDLE events[6];
+    ULONG buffer[4096], partial[4096];
+    ULONG length, count, entries, first_length = 0;
+    ULONG sizes[6], expected_length, partial_length;
+    NTSTATUS status;
+    unsigned int i, j, phase, created;
+    BOOL found, expected, closed[6] = {0};
+
+    for (created = 0; created < ARRAY_SIZE(events); created++)
+    {
+        events[created] = CreateEventW(NULL, FALSE, FALSE, NULL);
+
+        ok(!!events[created], "CreateEvent failed: %lu\n",
+           GetLastError());
+
+        if (!events[created]) break;
+    }
+
+    if (created != ARRAY_SIZE(events))
+        goto cleanup;
+
+    for (phase = 0; phase < 2; phase++)
+    {
+        if (phase)
+        {
+            closed[1] = CloseHandle(events[1]);
+            closed[3] = CloseHandle(events[3]);
+
+            ok(closed[1], "CloseHandle failed\n");
+            ok(closed[3], "CloseHandle failed\n");
+        }
+
+        count = 0xdeadbeef;
+
+        status = NtQueryInformationProcess(
+            GetCurrentProcess(), ProcessHandleCount,
+            &count, sizeof(count), NULL);
+
+        ok(!status, "Got status %#lx\n", status);
+        if (status) break;
+
+        memset(buffer, 0xa5, sizeof(buffer));
+        length = 0xdeadbeef;
+
+        status = NtQueryInformationProcess(
+            GetCurrentProcess(), ProcessHandleTable,
+            buffer, sizeof(buffer), &length);
+
+        ok(!status, "Got status %#lx\n", status);
+        if (status) break;
+
+        ok(length == count * sizeof(ULONG),
+           "Got length %lu for %lu handles\n", length, count);
+
+        ok(length >= 2 * sizeof(ULONG) &&
+           length <= sizeof(buffer) - 2 * sizeof(ULONG) &&
+           !(length % sizeof(ULONG)),
+           "Unexpected length %lu\n", length);
+
+        if (length < 2 * sizeof(ULONG) ||
+            length > sizeof(buffer) - 2 * sizeof(ULONG) ||
+            length % sizeof(ULONG))
+            break;
+
+        entries = length / sizeof(ULONG);
+
+        if (!phase)
+            first_length = length;
+        else
+            ok(length == first_length - 2 * sizeof(ULONG),
+               "Expected length %lu, got %lu\n",
+               (ULONG)(first_length - 2 * sizeof(ULONG)), length);
+
+        ok(buffer[entries] == 0xa5a5a5a5,
+           "Buffer modified beyond returned length\n");
+
+        for (i = 0; i < entries; i++)
+        {
+            ok(buffer[i] != 0, "Zero handle at index %u\n", i);
+
+            if (i)
+                ok(buffer[i] > buffer[i - 1],
+                   "Handles not sorted at index %u\n", i);
+        }
+
+        for (i = 0; i < ARRAY_SIZE(events); i++)
+        {
+            found = FALSE;
+
+            for (j = 0; j < entries; j++)
+            {
+                if (buffer[j] == (ULONG)(ULONG_PTR)events[i])
+                {
+                    found = TRUE;
+                    break;
+                }
+            }
+
+            expected = !closed[i];
+
+            ok(found == expected,
+               "Phase %u, handle %p: found %u, expected %u\n",
+               phase, events[i], found, expected);
+        }
+
+        sizes[0] = 4;
+        sizes[1] = 5;
+        sizes[2] = 8;
+        sizes[3] = length - sizeof(ULONG);
+        sizes[4] = length;
+        sizes[5] = length + sizeof(ULONG) + 1;
+
+        for (i = 0; i < ARRAY_SIZE(sizes); i++)
+        {
+            memset(partial, 0xa5, sizeof(partial));
+            partial_length = 0xdeadbeef;
+
+            expected_length = sizes[i] / sizeof(ULONG);
+            if (expected_length > entries)
+                expected_length = entries;
+            expected_length *= sizeof(ULONG);
+
+            status = NtQueryInformationProcess(
+                GetCurrentProcess(), ProcessHandleTable,
+                partial, sizes[i], &partial_length);
+
+            ok(!status, "Size %lu: got status %#lx\n",
+               sizes[i], status);
+
+            if (status) continue;
+
+            ok(partial_length == expected_length,
+               "Size %lu: got length %lu, expected %lu\n",
+               sizes[i], partial_length, expected_length);
+
+            ok(!memcmp(partial, buffer, expected_length),
+               "Unexpected handle values for size %lu\n",
+               sizes[i]);
+
+            ok(partial[expected_length / sizeof(ULONG)] == 0xa5a5a5a5,
+               "Buffer modified beyond expected length\n");
+        }
+
+        partial[0] = 0xa5a5a5a5;
+
+        status = NtQueryInformationProcess(
+            GetCurrentProcess(), ProcessHandleTable,
+            partial, sizeof(ULONG), NULL);
+
+        ok(!status, "Got status %#lx\n", status);
+        ok(partial[0] == buffer[0],
+           "Unexpected handle %#lx\n", partial[0]);
+    }
+
+cleanup:
+    for (i = 0; i < created; i++)
+    {
+        if (!closed[i]) CloseHandle(events[i]);
+    }
+}
+
+static void test_query_process_handletable_access(void)
+{
+    static const struct
+    {
+        DWORD access;
+        NTSTATUS expected;
+    }
+    tests[] =
+    {
+        { PROCESS_ALL_ACCESS, STATUS_SUCCESS },
+        { PROCESS_QUERY_INFORMATION, STATUS_ACCESS_DENIED },
+        { PROCESS_QUERY_LIMITED_INFORMATION, STATUS_ACCESS_DENIED },
+        { PROCESS_DUP_HANDLE, STATUS_ACCESS_DENIED },
+        { PROCESS_VM_READ, STATUS_ACCESS_DENIED },
+        { SYNCHRONIZE, STATUS_ACCESS_DENIED },
+        { PROCESS_QUERY_INFORMATION | PROCESS_DUP_HANDLE,
+          STATUS_SUCCESS },
+        { PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_DUP_HANDLE,
+          STATUS_ACCESS_DENIED },
+        { PROCESS_QUERY_INFORMATION | PROCESS_VM_READ,
+          STATUS_ACCESS_DENIED },
+        { PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ,
+          STATUS_ACCESS_DENIED },
+        { PROCESS_DUP_HANDLE | PROCESS_VM_READ,
+          STATUS_ACCESS_DENIED },
+        { PROCESS_QUERY_INFORMATION | PROCESS_DUP_HANDLE | PROCESS_VM_READ,
+          STATUS_SUCCESS },
+        { PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_DUP_HANDLE | PROCESS_VM_READ,
+          STATUS_ACCESS_DENIED }
+    };
+
+    static const ULONG sizes[] = { 0, 1, 2, 3, 4, 5, 7, 8, 9, 12 };
+
+    HANDLE handles[ARRAY_SIZE(tests) + 3];
+    NTSTATUS expected[ARRAY_SIZE(handles)];
+    NTSTATUS status, wanted;
+    ULONG buffer[4], length, written;
+    unsigned int i, j, k, n;
+
+    handles[0] = GetCurrentProcess();
+    expected[0] = STATUS_SUCCESS;
+
+    for (i = 0; i < ARRAY_SIZE(tests); i++)
+    {
+        handles[i + 1] = OpenProcess(tests[i].access, FALSE,
+                                     GetCurrentProcessId());
+        expected[i + 1] = tests[i].expected;
+
+        ok(!!handles[i + 1], "OpenProcess(%#lx) failed: %lu\n",
+           tests[i].access, GetLastError());
+    }
+
+    handles[ARRAY_SIZE(tests) + 1] = NULL;
+    expected[ARRAY_SIZE(tests) + 1] = STATUS_INVALID_HANDLE;
+
+    handles[ARRAY_SIZE(tests) + 2] =
+        CreateEventW(NULL, FALSE, FALSE, NULL);
+    expected[ARRAY_SIZE(tests) + 2] = STATUS_OBJECT_TYPE_MISMATCH;
+
+    ok(!!handles[ARRAY_SIZE(tests) + 2],
+       "CreateEvent failed: %lu\n", GetLastError());
+
+    for (i = 0; i < ARRAY_SIZE(handles); i++)
+    {
+        if (!handles[i] && i != ARRAY_SIZE(tests) + 1)
+            continue;
+
+        for (j = 0; j < ARRAY_SIZE(sizes); j++)
+        {
+            for (k = 0; k < 2; k++)
+            {
+                for (n = 0; n < ARRAY_SIZE(buffer); n++)
+                    buffer[n] = 0xdeadbeef;
+
+                length = 0xdeadbeef;
+
+                if (sizes[j] < sizeof(ULONG))
+                    wanted = STATUS_INFO_LENGTH_MISMATCH;
+                else if (k)
+                    wanted = STATUS_ACCESS_VIOLATION;
+                else
+                    wanted = expected[i];
+
+                status = NtQueryInformationProcess(
+                    handles[i], ProcessHandleTable,
+                    k ? NULL : buffer, sizes[j], &length);
+
+                ok(status == wanted,
+                   "Handle %u, size %lu, null buffer %u: "
+                   "got %#lx, expected %#lx\n",
+                   i, sizes[j], k, status, wanted);
+
+                if (wanted == STATUS_SUCCESS)
+                {
+                    written = sizes[j] / sizeof(ULONG);
+
+                    ok(length == written * sizeof(ULONG),
+                       "Got unexpected length %lu\n", length);
+
+                    for (n = 0; n < written; n++)
+                    {
+                        ok(buffer[n] != 0xdeadbeef && buffer[n],
+                           "Invalid handle at index %u: %#lx\n",
+                           n, buffer[n]);
+                    }
+                }
+                else
+                {
+                    written = 0;
+
+                    ok(length == 0xdeadbeef,
+                       "Return length was modified: %#lx\n", length);
+                }
+
+                for (n = written; n < ARRAY_SIZE(buffer); n++)
+                {
+                    ok(buffer[n] == 0xdeadbeef,
+                       "Buffer entry %u was modified: %#lx\n",
+                       n, buffer[n]);
+                }
+            }
+        }
+    }
+
+    for (i = 1; i < ARRAY_SIZE(handles); i++)
+    {
+        if (handles[i]) CloseHandle(handles[i]);
+    }
+}
+
+static void test_query_process_handletable_remote(void)
+{
+    STARTUPINFOW startup = { sizeof(startup) };
+    PROCESS_INFORMATION pi;
+    WCHAR path[MAX_PATH];
+    HANDLE process, event, remote_event = NULL;
+    ULONG buffer[4096], count, length, initial_count = 0;
+    NTSTATUS status;
+    unsigned int phase, i;
+    DWORD ret;
+    BOOL found;
+
+    ret = GetModuleFileNameW(NULL, path, ARRAY_SIZE(path));
+
+    ok(ret && ret < ARRAY_SIZE(path),
+       "GetModuleFileName failed: %lu\n", GetLastError());
+
+    if (!ret || ret >= ARRAY_SIZE(path)) return;
+
+    ret = CreateProcessW(path, NULL, NULL, NULL, FALSE,
+                         CREATE_SUSPENDED, NULL, NULL,
+                         &startup, &pi);
+
+    ok(ret, "CreateProcess failed: %lu\n", GetLastError());
+    if (!ret) return;
+
+    process = OpenProcess(
+        PROCESS_QUERY_INFORMATION | PROCESS_DUP_HANDLE,
+        FALSE, pi.dwProcessId);
+
+    ok(!!process, "OpenProcess failed: %lu\n", GetLastError());
+
+    event = CreateEventW(NULL, FALSE, FALSE, NULL);
+
+    ok(!!event, "CreateEvent failed: %lu\n", GetLastError());
+
+    if (!process || !event) goto cleanup;
+
+    for (phase = 0; phase < 2; phase++)
+    {
+        if (phase)
+        {
+            ret = DuplicateHandle(GetCurrentProcess(), event,
+                                  process, &remote_event,
+                                  0, FALSE, DUPLICATE_SAME_ACCESS);
+
+            ok(ret, "DuplicateHandle failed: %lu\n", GetLastError());
+            if (!ret) break;
+        }
+
+        count = 0xdeadbeef;
+
+        status = NtQueryInformationProcess(
+            process, ProcessHandleCount,
+            &count, sizeof(count), NULL);
+
+        ok(!status, "Got status %#lx\n", status);
+        if (status) break;
+
+        if (!phase)
+            initial_count = count;
+        else
+            ok(count == initial_count + 1,
+               "Expected %lu handles, got %lu\n",
+               initial_count + 1, count);
+
+        memset(buffer, 0xa5, sizeof(buffer));
+        length = 0xdeadbeef;
+
+        status = NtQueryInformationProcess(
+            process, ProcessHandleTable,
+            buffer, sizeof(buffer), &length);
+
+        ok(!status, "Got status %#lx\n", status);
+        if (status) break;
+
+        ok(length == count * sizeof(ULONG),
+           "Unexpected length %lu for %lu handles\n",
+           length, count);
+
+        ok(length < sizeof(buffer) && !(length % sizeof(ULONG)),
+           "Invalid length %lu\n", length);
+
+        if (length >= sizeof(buffer) || length % sizeof(ULONG))
+            break;
+
+        ok(buffer[length / sizeof(ULONG)] == 0xa5a5a5a5,
+           "Buffer modified beyond returned length\n");
+
+        if (phase)
+        {
+            found = FALSE;
+
+            for (i = 0; i < length / sizeof(ULONG); i++)
+            {
+                if (buffer[i] == (ULONG)(ULONG_PTR)remote_event)
+                {
+                    found = TRUE;
+                    break;
+                }
+            }
+
+            ok(found, "Remote handle %p not found\n", remote_event);
+        }
+    }
+
+cleanup:
+    ret = TerminateProcess(pi.hProcess, 0);
+    ok(ret, "TerminateProcess failed: %lu\n", GetLastError());
+
+    ret = WaitForSingleObject(pi.hProcess, 5000);
+    ok(ret == WAIT_OBJECT_0, "Unexpected wait result %#lx\n", ret);
+
+    if (ret == WAIT_OBJECT_0 && process)
+    {
+        static const ULONG sizes[] =
+        {
+            sizeof(ULONG),
+            sizeof(buffer)
+        };
+
+        count = 0xdeadbeef;
+        length = 0xdeadbeef;
+
+        status = NtQueryInformationProcess(
+            process, ProcessHandleCount,
+            &count, sizeof(count), &length);
+
+        ok(status == STATUS_SUCCESS,
+        "Got unexpected status %#lx\n", status);
+
+        ok(count == 0,
+        "Terminated process has %lu handles\n", count);
+
+        ok(length == sizeof(ULONG),
+        "Got unexpected length %lu\n", length);
+
+        for (phase = 0; phase < ARRAY_SIZE(sizes); phase++)
+        {
+            memset(buffer, 0xa5, sizeof(buffer));
+            length = 0xdeadbeef;
+
+            status = NtQueryInformationProcess(
+                process, ProcessHandleTable,
+                buffer, sizes[phase], &length);
+
+            ok(status == STATUS_PROCESS_IS_TERMINATING,
+            "Size %lu: got unexpected status %#lx\n",
+            sizes[phase], status);
+
+            ok(length == 0,
+            "Size %lu: unexpected length %lu\n",
+            sizes[phase], length);
+
+            for (i = 0; i < ARRAY_SIZE(buffer); i++)
+            {
+                if (buffer[i] != 0xa5a5a5a5) break;
+            }
+
+            ok(i == ARRAY_SIZE(buffer),
+            "Size %lu: buffer modified at index %u\n",
+            sizes[phase], i);
+        }
+    }
+
+    if (event) CloseHandle(event);
+    if (process) CloseHandle(process);
+
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+}
+
+static void test_query_process_handletable_buffers(void)
+{
+    static const struct
+    {
+        const char *name;
+        int offset;
+        ULONG size;
+        BOOL invalid_handle;
+        NTSTATUS expected;
+    }
+    tests[] =
+    {
+        { "Valid buffer", -4, 4, FALSE,
+        STATUS_SUCCESS },
+
+        { "Unaligned buffer", -7, 4, FALSE,
+        STATUS_DATATYPE_MISALIGNMENT },
+
+        { "Partial ULONG", -2, 4, FALSE,
+        STATUS_DATATYPE_MISALIGNMENT },
+
+        { "Trailing byte", -4, 5, FALSE,
+        STATUS_ACCESS_VIOLATION },
+
+        { "Two ULONGs", -4, 8, FALSE,
+        STATUS_ACCESS_VIOLATION },
+
+        { "No access, small size", 0, 3, FALSE,
+        STATUS_INFO_LENGTH_MISMATCH },
+
+        { "No access", 0, 4, FALSE,
+        STATUS_ACCESS_VIOLATION },
+
+        { "No access, invalid handle", 0, 4, TRUE,
+        STATUS_ACCESS_VIOLATION },
+    };
+
+    SYSTEM_INFO si;
+    BYTE *memory, *boundary;
+    ULONG length, tail[2], data[2];
+    DWORD old_protect;
+    NTSTATUS status;
+    unsigned int i;
+    BOOL boundary_protected;
+
+    GetSystemInfo(&si);
+
+    memory = VirtualAlloc(NULL, 2 * si.dwPageSize,
+                          MEM_RESERVE | MEM_COMMIT,
+                          PAGE_READWRITE);
+
+    ok(!!memory, "VirtualAlloc failed: %lu\n", GetLastError());
+    if (!memory) return;
+
+    boundary = memory + si.dwPageSize;
+
+    boundary_protected = VirtualProtect(boundary, si.dwPageSize,
+                        PAGE_NOACCESS, &old_protect);
+    ok(boundary_protected, "VirtualProtect failed: %lu\n", GetLastError());
+    if (!boundary_protected)
+    {
+        VirtualFree(memory, 0, MEM_RELEASE);
+        return;
+    }
+
+    for (i = 0; i < ARRAY_SIZE(tests); i++)
+    {
+        memset(memory, 0xa5, si.dwPageSize);
+        length = 0xdeadbeef;
+
+        status = NtQueryInformationProcess(
+            tests[i].invalid_handle ? NULL : GetCurrentProcess(),
+            ProcessHandleTable,
+            boundary + tests[i].offset,
+            tests[i].size,
+            &length);
+
+        memcpy(tail, boundary - sizeof(tail), sizeof(tail));
+
+        ok(status == tests[i].expected,
+        "%s: got status %#lx, expected %#lx\n",
+        tests[i].name, status, tests[i].expected);
+
+        ok(tail[0] == 0xa5a5a5a5,
+        "%s: unexpected buffer modification %#lx\n",
+        tests[i].name, tail[0]);
+
+        if (tests[i].expected == STATUS_SUCCESS)
+        {
+            ok(length == sizeof(ULONG),
+            "%s: unexpected length %lu\n",
+            tests[i].name, length);
+
+            ok(tail[1] && tail[1] != 0xa5a5a5a5,
+            "%s: unexpected handle %#lx\n",
+            tests[i].name, tail[1]);
+        }
+        else
+        {
+            ok(length == 0xdeadbeef,
+            "%s: return length modified %#lx\n",
+            tests[i].name, length);
+
+            ok(tail[1] == 0xa5a5a5a5,
+            "%s: buffer modified %#lx\n",
+            tests[i].name, tail[1]);
+        }
+    }
+
+    memset(memory, 0xa5, si.dwPageSize);
+    memset(data, 0xa5, sizeof(data));
+
+    status = NtQueryInformationProcess(
+        GetCurrentProcess(), ProcessHandleTable,
+        data, sizeof(ULONG),
+        (ULONG *)(boundary - 2));
+
+    memcpy(tail, boundary - sizeof(tail), sizeof(tail));
+    ok(status == STATUS_ACCESS_VIOLATION,
+    "Got unexpected status %#lx\n", status);
+
+    ok(data[0] == 0xa5a5a5a5 &&
+    data[1] == 0xa5a5a5a5,
+    "Output buffer modified: %#lx, %#lx\n",
+    data[0], data[1]);
+
+    ok(tail[0] == 0xa5a5a5a5 &&
+    tail[1] == 0xa5a5a5a5,
+    "Return length buffer modified: %#lx, %#lx\n",
+    tail[0], tail[1]);
+
+    VirtualFree(memory, 0, MEM_RELEASE);
+}
+
+static void test_query_process_handletable_return_length(void)
+{
+    HANDLE self = GetCurrentProcess();
+    ULONG buffer[2], length_buffer[2];
+    void *inaccessible;
+    NTSTATUS status;
+    unsigned int i;
+
+    inaccessible = VirtualAlloc(NULL, 4096,
+                                MEM_RESERVE | MEM_COMMIT,
+                                PAGE_NOACCESS);
+
+    ok(!!inaccessible, "VirtualAlloc failed: %lu\n", GetLastError());
+    if (!inaccessible) return;
+
+    {
+        const struct
+        {
+            const char *name;
+            HANDLE process;
+            void *info;
+            ULONG size;
+            ULONG *ret_len;
+            NTSTATUS expected;
+        }
+        tests[] =
+        {
+            { "Valid arguments",
+            self, buffer, 4, length_buffer,
+            STATUS_SUCCESS },
+
+            { "Optional return length",
+            self, buffer, 4, NULL,
+            STATUS_SUCCESS },
+
+            { "Inaccessible return length",
+            self, buffer, 4, inaccessible,
+            STATUS_ACCESS_VIOLATION },
+
+            { "Small size, inaccessible return length",
+            self, buffer, 3, inaccessible,
+            STATUS_ACCESS_VIOLATION },
+
+            { "Invalid handle, inaccessible return length",
+            NULL, buffer, 4, inaccessible,
+            STATUS_ACCESS_VIOLATION },
+
+            { "NULL buffer, inaccessible return length",
+            self, NULL, 4, inaccessible,
+            STATUS_ACCESS_VIOLATION },
+
+            { "Unaligned buffer, inaccessible return length",
+            self, (BYTE *)buffer + 1, 4, inaccessible,
+            STATUS_DATATYPE_MISALIGNMENT },
+
+            { "Inaccessible buffer and return length",
+            self, inaccessible, 4, inaccessible,
+            STATUS_ACCESS_VIOLATION },
+
+            { "Unaligned return length",
+            self, buffer, 4,
+            (ULONG *)((BYTE *)length_buffer + 1),
+            STATUS_SUCCESS },
+
+            { "Zero size, unaligned buffer",
+            self, (BYTE *)buffer + 1, 0, length_buffer,
+            STATUS_INFO_LENGTH_MISMATCH },
+
+            { "Small size, unaligned buffer",
+            self, (BYTE *)buffer + 1, 3, length_buffer,
+            STATUS_DATATYPE_MISALIGNMENT },
+
+            { "Zero size, inaccessible return length",
+            self, buffer, 0, inaccessible,
+            STATUS_ACCESS_VIOLATION },
+
+            { "Zero size, unaligned buffer, inaccessible return length",
+            self, (BYTE *)buffer + 1, 0, inaccessible,
+            STATUS_ACCESS_VIOLATION },
+
+            { "Small size, unaligned buffer, inaccessible return length",
+            self, (BYTE *)buffer + 1, 3, inaccessible,
+            STATUS_DATATYPE_MISALIGNMENT },
+        };
+
+
+    for (i = 0; i < ARRAY_SIZE(tests); i++)
+    {
+        ULONG expected_length[2] = {0xa5a5a5a5, 0xa5a5a5a5};
+
+        memset(buffer, 0xa5, sizeof(buffer));
+        memset(length_buffer, 0xa5, sizeof(length_buffer));
+
+        status = NtQueryInformationProcess(
+            tests[i].process,
+            ProcessHandleTable,
+            tests[i].info,
+            tests[i].size,
+            tests[i].ret_len);
+
+        ok(status == tests[i].expected,
+            "%s: got status %#lx, expected %#lx\n",
+            tests[i].name, status, tests[i].expected);
+
+        if (tests[i].expected == STATUS_SUCCESS)
+        {
+            ok(buffer[0] && buffer[0] != 0xa5a5a5a5,
+            "%s: unexpected handle %#lx\n",
+            tests[i].name, buffer[0]);
+
+            if (tests[i].ret_len == length_buffer)
+                expected_length[0] = sizeof(ULONG);
+            else if (tests[i].ret_len ==
+                    (ULONG *)((BYTE *)length_buffer + 1))
+            {
+                expected_length[0] = 0x000004a5;
+                expected_length[1] = 0xa5a5a500;
+            }
+        }
+        else
+        {
+            ok(buffer[0] == 0xa5a5a5a5,
+            "%s: output buffer modified %#lx\n",
+            tests[i].name, buffer[0]);
+        }
+
+        ok(buffer[1] == 0xa5a5a5a5,
+        "%s: output buffer overrun %#lx\n",
+        tests[i].name, buffer[1]);
+
+        ok(!memcmp(length_buffer, expected_length,
+                sizeof(length_buffer)),
+        "%s: unexpected length buffer %#lx, %#lx\n",
+        tests[i].name, length_buffer[0], length_buffer[1]);
+    }
+
+    }
+
+    VirtualFree(inaccessible, 0, MEM_RELEASE);
+}
+
 START_TEST(info)
 {
     char **argv;
@@ -4951,6 +5692,11 @@ START_TEST(info)
     test_query_process_handlecount();
     test_query_process_handlecount_access();
     test_query_process_handlecount_errors();
+    test_query_process_handletable();
+    test_query_process_handletable_access();
+    test_query_process_handletable_remote();
+    test_query_process_handletable_buffers();
+    test_query_process_handletable_return_length();
     test_query_process_wow64();
     test_query_process_image_file_name();
     test_query_process_debug_object_handle(argc, argv);

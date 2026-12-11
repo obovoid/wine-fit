@@ -1394,10 +1394,43 @@ NTSTATUS WINAPI NtQueryInformationProcess( HANDLE handle, PROCESSINFOCLASS class
         len = sizeof(ULONG);
         break;
 
+
     case ProcessHandleTable:
-        FIXME( "ProcessHandleTable (%p,%p,0x%08x,%p) stub\n", handle, info, size, ret_len );
-        len = 0;
-        break;
+        if (size && ((ULONG_PTR)info & 3))
+            return STATUS_DATATYPE_MISALIGNMENT;
+
+        if (ret_len && !virtual_check_buffer_for_write( ret_len, sizeof(*ret_len) ))
+            return STATUS_ACCESS_VIOLATION;
+
+        if (size < sizeof(ULONG))
+            return STATUS_INFO_LENGTH_MISMATCH;
+
+        if (!virtual_check_buffer_for_write( info, size ))
+            return STATUS_ACCESS_VIOLATION;
+
+        SERVER_START_REQ(get_process_handle_table)
+        {
+            req->handle = wine_server_obj_handle( handle );
+
+            wine_server_set_reply( req, info, size );
+
+            if (!(ret = virtual_locked_server_call( req )))
+                len = wine_server_reply_size( reply );
+            else if (ret == STATUS_PROCESS_IS_TERMINATING)
+                len = 0;
+        }
+        SERVER_END_REQ;
+
+        if (ret == STATUS_INVALID_USER_BUFFER)
+            return STATUS_ACCESS_VIOLATION;
+
+        if (ret && ret != STATUS_PROCESS_IS_TERMINATING)
+            return ret;
+
+        if (ret_len && virtual_uninterrupted_write_memory( ret_len, &len, sizeof(*ret_len) ))
+            return STATUS_ACCESS_VIOLATION;
+
+        return ret;
 
     case ProcessAffinityMask:
         len = sizeof(ULONG_PTR);
