@@ -18,6 +18,7 @@ DECL_HANDLER(terminate_process);
 DECL_HANDLER(terminate_thread);
 DECL_HANDLER(get_process_info);
 DECL_HANDLER(get_process_handle_count);
+DECL_HANDLER(get_process_handle_table);
 DECL_HANDLER(get_process_debug_info);
 DECL_HANDLER(get_process_image_name);
 DECL_HANDLER(get_process_vm_counters);
@@ -330,6 +331,7 @@ static const req_handler req_handlers[REQ_NB_REQUESTS] =
     (req_handler)req_terminate_thread,
     (req_handler)req_get_process_info,
     (req_handler)req_get_process_handle_count,
+    (req_handler)req_get_process_handle_table,
     (req_handler)req_get_process_debug_info,
     (req_handler)req_get_process_image_name,
     (req_handler)req_get_process_vm_counters,
@@ -776,6 +778,9 @@ C_ASSERT( offsetof(struct get_process_handle_count_request, handle) == 12 );
 C_ASSERT( sizeof(struct get_process_handle_count_request) == 16 );
 C_ASSERT( offsetof(struct get_process_handle_count_reply, count) == 8 );
 C_ASSERT( sizeof(struct get_process_handle_count_reply) == 16 );
+C_ASSERT( offsetof(struct get_process_handle_table_request, handle) == 12 );
+C_ASSERT( sizeof(struct get_process_handle_table_request) == 16 );
+C_ASSERT( sizeof(struct get_process_handle_table_reply) == 8 );
 C_ASSERT( offsetof(struct get_process_debug_info_request, handle) == 12 );
 C_ASSERT( sizeof(struct get_process_debug_info_request) == 16 );
 C_ASSERT( offsetof(struct get_process_debug_info_reply, debug) == 8 );

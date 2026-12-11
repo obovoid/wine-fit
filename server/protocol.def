@@ -1281,6 +1281,13 @@ typedef volatile struct
     unsigned int count;            /* number of open handles */
 @END
 
+/* Retrieve the handle table of a process */
+@REQ(get_process_handle_table)
+    obj_handle_t handle;        /* process handle */
+@REPLY
+    VARARG(handles,uints);      /* list of open handles */
+@END
+
 /* Retrieve debug information about a process */
 @REQ(get_process_debug_info)
     obj_handle_t handle;           /* process handle */

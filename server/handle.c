@@ -872,6 +872,46 @@ DECL_HANDLER(get_process_handle_count)
     release_object( process );
 }
 
+DECL_HANDLER(get_process_handle_table)
+{
+    struct process *process;
+    struct handle_table *table;
+    obj_handle_t *handles;
+    unsigned int count = 0;
+    unsigned int max_handles;
+    int i;
+
+    if (!(process = get_process_from_handle( req->handle,
+            PROCESS_QUERY_INFORMATION | PROCESS_DUP_HANDLE ))) return;
+
+    if (!(table = process->handles))
+    {
+        set_error( STATUS_PROCESS_IS_TERMINATING );
+        release_object( process );
+        return;
+    }
+
+    max_handles = get_reply_max_size() / sizeof(*handles);
+
+    for (i = 0; i <= table->last && count < max_handles; i++)
+    {
+        if (table->entries[i].ptr) count++;
+    }
+
+    if (count && (handles = set_reply_data_size( count * sizeof(*handles) )))
+    {
+        unsigned int written = 0;
+
+        for (i = 0; i <= table->last && written < count; i++)
+        {
+            if (table->entries[i].ptr)
+                handles[written++] = index_to_handle( i );
+        }
+    }
+
+    release_object( process );
+}
+
 DECL_HANDLER(get_system_handles)
 {
     struct enum_handle_info info;
