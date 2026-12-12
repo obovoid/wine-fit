@@ -1,6 +1,3 @@
-## PREAMBLE
-This is a fork of the GitHub mirror of Wine. As long as this notice remains, this fork will not function as expected and should not be used.
-
 ## INTRODUCTION
 
 Wine is a program which allows running Microsoft Windows programs
