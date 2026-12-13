@@ -1863,6 +1863,25 @@ void init_registry(void)
     static const struct unicode_str HKU_name = { HKU_default, sizeof(HKU_default) };
     static const struct unicode_str perflib_name = { perflib, sizeof(perflib) };
     static const struct unicode_str controlset_name = { controlset, sizeof(controlset) };
+    static const WCHAR clsid[] =
+        {'C','L','S','I','D'};
+    static const WCHAR directshow[] =
+        {'D','i','r','e','c','t','S','h','o','w'};
+    static const WCHAR interface[] =
+        {'I','n','t','e','r','f','a','c','e'};
+    static const WCHAR media_type[] =
+        {'M','e','d','i','a',' ','T','y','p','e'};
+    static const WCHAR media_foundation[] =
+        {'M','e','d','i','a','F','o','u','n','d','a','t','i','o','n'};
+
+    static const struct unicode_str redirected_classes[] =
+    {
+        {clsid, sizeof(clsid)},
+        {directshow, sizeof(directshow)},
+        {interface, sizeof(interface)},
+        {media_type, sizeof(media_type)},
+        {media_foundation, sizeof(media_foundation)}
+    };
 
     WCHAR *current_user_path;
     struct unicode_str current_user_str;
@@ -1941,7 +1960,24 @@ void init_registry(void)
             key->flags |= KEY_WOWSHARE;
             release_object( key );
         }
-        /* FIXME: handle HKCU too */
+
+        /* Initialize the redirected per-user Classes keys. */
+        if ((key = create_key_recursive( hkcu, name, current_time )))
+        {
+            struct key *subkey;
+            unsigned int j;
+
+            key->flags |= KEY_WOWSHARE;
+
+            for (j = 0; j < ARRAY_SIZE(redirected_classes); j++)
+            {
+                if ((subkey = create_key_recursive(
+                        key, redirected_classes[j], current_time )))
+                    release_object( subkey );
+            }
+
+            release_object( key );
+        }
     }
 
     if ((key = create_key_recursive( hklm, perflib_name, current_time )))

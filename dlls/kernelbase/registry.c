@@ -104,50 +104,103 @@ static BOOL is_wow6432node( const UNICODE_STRING *name )
 
 static BOOL is_classes_root( const UNICODE_STRING *name )
 {
-    static const WCHAR classes_root[] = L"\\Registry\\Machine\\Software\\Classes\\";
-    DWORD classes_root_len = ARRAY_SIZE( classes_root ) - 1;
+    static const WCHAR machine[] =
+        L"\\Registry\\Machine\\Software\\Classes";
+    static const WCHAR user[] =
+        L"\\Registry\\User\\";
+    static const WCHAR classes[] =
+        L"\\Software\\Classes";
+
     DWORD len = name->Length / sizeof(WCHAR);
-    return (len >= classes_root_len - 1 && !wcsnicmp( name->Buffer, classes_root, min( len, classes_root_len ) ));
+    DWORD i = ARRAY_SIZE(user) - 1;
+
+    if (len == ARRAY_SIZE(machine) - 1 &&
+        !wcsnicmp( name->Buffer, machine, len ))
+        return TRUE;
+
+    if (len <= i || wcsnicmp( name->Buffer, user, i ))
+        return FALSE;
+
+    /* Skip the user identifier. */
+    while (i < len && name->Buffer[i] != '\\') i++;
+
+    return i > ARRAY_SIZE(user) - 1 &&
+           len - i == ARRAY_SIZE(classes) - 1 &&
+           !wcsnicmp( name->Buffer + i, classes, len - i );
 }
 
-static BOOL is_classes_wow6432node( HKEY key )
+static NTSTATUS resolve_classes_wow6432node( HKEY key, HKEY *parent,
+                                           ACCESS_MASK access )
 {
+    static const WCHAR suffix[] = L"\\Wow6432Node";
+    const DWORD suffix_len = sizeof(suffix) - sizeof(WCHAR);
+
     char buffer[256], *buf_ptr = buffer;
     KEY_NAME_INFORMATION *info = (KEY_NAME_INFORMATION *)buffer;
     DWORD len = sizeof(buffer);
+    OBJECT_ATTRIBUTES attr;
     UNICODE_STRING name;
     NTSTATUS status;
-    BOOL ret = FALSE;
 
-    /* Obtain the name of the root key */
+    if (parent) *parent = NULL;
+
     status = NtQueryKey( key, KeyNameInformation, info, len, &len );
-    if (status && status != STATUS_BUFFER_OVERFLOW) return FALSE;
 
-    /* Retry with a dynamically allocated buffer */
-    while (status == STATUS_BUFFER_OVERFLOW)
+    while (status == STATUS_BUFFER_OVERFLOW ||
+           status == STATUS_BUFFER_TOO_SMALL)
     {
         if (buf_ptr != buffer) HeapFree( GetProcessHeap(), 0, buf_ptr );
-        if (!(buf_ptr = HeapAlloc( GetProcessHeap(), 0, len ))) return FALSE;
+        if (!(buf_ptr = HeapAlloc( GetProcessHeap(), 0, len )))
+            return STATUS_NO_MEMORY;
+
         info = (KEY_NAME_INFORMATION *)buf_ptr;
         status = NtQueryKey( key, KeyNameInformation, info, len, &len );
     }
 
-    /* Check if the key ends in Wow6432Node and if the root is the Classes key*/
-    if (!status && info->NameLength / sizeof(WCHAR) >= 11)
+    if (!status)
     {
-        name.Buffer = info->Name + info->NameLength / sizeof(WCHAR) - 11;
-        name.Length = 11 * sizeof(WCHAR);
-        if (is_wow6432node( &name ))
+        status = STATUS_OBJECT_NAME_NOT_FOUND;
+
+        if (info->NameLength >= suffix_len &&
+            info->NameLength <= 0xfffe &&
+            !wcsnicmp( info->Name +
+                       (info->NameLength - suffix_len) / sizeof(WCHAR),
+                       suffix, suffix_len / sizeof(WCHAR) ))
         {
             name.Buffer = info->Name;
-            name.Length = info->NameLength;
-            ret = is_classes_root( &name );
+            name.Length = info->NameLength - suffix_len;
+            name.MaximumLength = name.Length;
+
+            if (is_classes_root( &name ))
+            {
+                status = STATUS_SUCCESS;
+
+                if (parent)
+                {
+                    InitializeObjectAttributes( &attr, &name,
+                                                OBJ_CASE_INSENSITIVE,
+                                                NULL, NULL );
+
+                    access = (access & ~KEY_WOW64_32KEY) |
+                             KEY_WOW64_64KEY;
+
+                    status = NtOpenKeyEx( (HANDLE *)parent,
+                                          access, &attr, 0 );
+
+                    if (status == STATUS_OBJECT_NAME_NOT_FOUND)
+                        status = STATUS_OBJECT_PATH_NOT_FOUND;
+                }
+            }
         }
     }
 
     if (buf_ptr != buffer) HeapFree( GetProcessHeap(), 0, buf_ptr );
+    return status;
+}
 
-    return ret;
+static BOOL is_classes_wow6432node( HKEY key )
+{
+    return !resolve_classes_wow6432node( key, NULL, 0 );
 }
 
 /* Open the Wow6432Node subkey of the specified key */
@@ -159,19 +212,6 @@ static HANDLE open_wow6432node( HANDLE key )
 
     InitializeObjectAttributes( &attr, &nameW, 0, key, NULL );
     if (NtOpenKeyEx( &ret, MAXIMUM_ALLOWED | KEY_WOW64_64KEY, &attr, 0 )) return key;
-    return ret;
-}
-
-/* Open HKCR, which should already exist because it's used when we're in its Wow6432Node child */
-static HANDLE open_classes_root( void )
-{
-    OBJECT_ATTRIBUTES attr;
-    UNICODE_STRING nameW;
-    HANDLE ret = 0;
-
-    InitializeObjectAttributes( &attr, &nameW, 0, 0, NULL );
-    RtlInitUnicodeString( &nameW, root_key_names[0] );
-    NtOpenKeyEx( &ret, MAXIMUM_ALLOWED, &attr, 0 );
     return ret;
 }
 
@@ -218,17 +258,20 @@ static NTSTATUS open_subkey( HKEY *subkey, HKEY root, UNICODE_STRING *name, DWOR
     status = open_key( subkey, root, &str, options, access_64, FALSE );
     if (status == STATUS_OBJECT_NAME_NOT_FOUND && root && is_wow64_key)
     {
-        /* Try to open the shared parent if we can't find the key in the Wow6432Node */
-        if (!is_classes_wow6432node( root ))
-            return STATUS_OBJECT_NAME_NOT_FOUND;
+        HKEY shared_root;
 
-        root = open_classes_root();
-        status = open_key( subkey, root, &str, options, access_64, FALSE );
+        /* Try the shared Classes parent if the redirected key is absent. */
+        status = resolve_classes_wow6432node( root, &shared_root,
+                                            MAXIMUM_ALLOWED );
+        if (status) return status;
+
+        status = open_key( subkey, shared_root, &str,
+                        options, access_64, FALSE );
 
         if (!status)
-            NtClose( root );
+            NtClose( shared_root );
         else
-            *subkey = root;
+            *subkey = shared_root;
     }
 
     if (!status)
@@ -343,10 +386,21 @@ static NTSTATUS open_key( HKEY *retkey, HKEY root, UNICODE_STRING *name, DWORD o
     }
 
     /* Return the shared parent if we didn't explicitly look for the Wow6432Node */
-    if (!status && !was_wow6432node && is_wow64_key && is_classes_wow6432node( subkey_root ))
+    if (!status && !was_wow6432node && is_wow64_key &&
+        is_classes_wow6432node( subkey_root ))
     {
-        if (subkey_root && subkey_root != root) NtClose( subkey_root );
-        subkey_root = open_classes_root();
+        HKEY shared_root;
+
+        status = resolve_classes_wow6432node( subkey_root,
+                                            &shared_root, access );
+
+        if (!status)
+        {
+            if (subkey_root != root) NtClose( subkey_root );
+            subkey_root = shared_root;
+        }
+        else if (status == STATUS_OBJECT_NAME_NOT_FOUND)
+            status = STATUS_OBJECT_PATH_NOT_FOUND;
     }
 
     if (!status || (status == STATUS_OBJECT_NAME_NOT_FOUND && create))
