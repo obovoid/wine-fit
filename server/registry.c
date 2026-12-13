@@ -911,9 +911,18 @@ static void enum_key( struct key *key, int index, int info_class, struct enum_ke
         set_error( STATUS_INVALID_PARAMETER );
         return;
     }
-    reply->subkeys = key->last_subkey + 1;
-    reply->values  = key->last_value + 1;
-    reply->modif   = key->modif;
+    if (info_class == KeyNameInformation)
+    {
+        reply->subkeys = 0;
+        reply->values  = 0;
+        reply->modif   = 0;
+    }
+    else
+    {
+        reply->subkeys = key->last_subkey + 1;
+        reply->values  = key->last_value + 1;
+        reply->modif   = key->modif;
+    }
     reply->total   = namelen + classlen;
 
     len = min( reply->total, get_reply_max_size() );
@@ -2219,8 +2228,45 @@ DECL_HANDLER(flush_key)
 DECL_HANDLER(enum_key)
 {
     struct key *key;
+    unsigned int access;
 
-    if ((key = get_hkey_obj( req->hkey, req->index == -1 ? 0 : KEY_ENUMERATE_SUB_KEYS )))
+    if (req->index == -1)
+    {
+        switch (req->info_class)
+        {
+        case KeyBasicInformation:
+        case KeyNodeInformation:
+        case KeyFullInformation:
+        case KeyCachedInformation:
+            access = KEY_QUERY_VALUE;
+            break;
+
+        case KeyNameInformation:
+            access = 0;
+            break;
+
+        default:
+            set_error( STATUS_INVALID_PARAMETER );
+            return;
+        }
+    }
+    else
+    {
+        switch (req->info_class)
+        {
+        case KeyBasicInformation:
+        case KeyNodeInformation:
+        case KeyFullInformation:
+            access = KEY_ENUMERATE_SUB_KEYS;
+            break;
+
+        default:
+            set_error( STATUS_INVALID_PARAMETER );
+            return;
+        }
+    }
+
+    if ((key = get_hkey_obj( req->hkey, access )))
     {
         enum_key( key, req->index, req->info_class, reply );
         release_object( key );

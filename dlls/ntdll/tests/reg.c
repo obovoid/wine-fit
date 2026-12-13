@@ -2142,6 +2142,284 @@ static void test_NtQueryKey(void)
     pNtClose(key);
 }
 
+static void test_NtQueryKey_access_edges(HANDLE root,
+                                        OBJECT_ATTRIBUTES *attr)
+{
+    static const ACCESS_MASK accesses[] =
+    {
+        KEY_QUERY_VALUE,
+        KEY_ENUMERATE_SUB_KEYS,
+        KEY_QUERY_VALUE | KEY_ENUMERATE_SUB_KEYS,
+        KEY_SET_VALUE
+    };
+
+    static const KEY_INFORMATION_CLASS classes[] =
+    {
+        KeyBasicInformation,
+        KeyNodeInformation,
+        KeyFullInformation,
+        KeyNameInformation,
+        KeyCachedInformation
+    };
+
+    static const ULONG indexes[] = {0, 0xffffffff};
+
+    union
+    {
+        ULONGLONG align;
+        BYTE data[2048];
+    } buffer;
+
+    OBJECT_ATTRIBUTES child_attr;
+    UNICODE_STRING name;
+    HANDLE child, key, closed_key = NULL;
+    NTSTATUS status, expected;
+    ULONG disposition, length;
+    unsigned int i, j, k;
+
+    pRtlCreateUnicodeStringFromAsciiz(
+        &name, "query_access_child");
+
+    InitializeObjectAttributes(
+        &child_attr, &name, 0, root, NULL);
+
+    status = pNtCreateKey(&child, KEY_ALL_ACCESS,
+                          &child_attr, 0, NULL, 0,
+                          &disposition);
+
+    pRtlFreeUnicodeString(&name);
+
+    ok(status == STATUS_SUCCESS,
+       "NtCreateKey returned %#lx\n", status);
+    if (status) return;
+
+    for (i = 0; i < ARRAY_SIZE(accesses); i++)
+    {
+        status = pNtOpenKey(&key, accesses[i], attr);
+
+        ok(status == STATUS_SUCCESS,
+           "NtOpenKey returned %#lx\n", status);
+        if (status) continue;
+
+        for (j = 0; j < ARRAY_SIZE(classes); j++)
+        {
+            for (k = 0; k < ARRAY_SIZE(indexes); k++)
+            {
+                memset(buffer.data, 0xcc,
+                       sizeof(buffer.data));
+
+                length = 0xdeadbeef;
+
+                status = pNtEnumerateKey(
+                    key, indexes[k], classes[j],
+                    buffer.data, sizeof(buffer.data),
+                    &length);
+
+                if (classes[j] == KeyNameInformation ||
+                    classes[j] == KeyCachedInformation)
+                    expected = STATUS_INVALID_PARAMETER;
+                else if (!(accesses[i] & KEY_ENUMERATE_SUB_KEYS))
+                    expected = STATUS_ACCESS_DENIED;
+                else if (indexes[k] == 0xffffffff)
+                    expected = STATUS_NO_MORE_ENTRIES;
+                else
+                    expected = STATUS_SUCCESS;
+
+                ok(status == expected,
+                    "Enum access=%#lx, class=%u, index=%#lx: "
+                    "got %#lx, expected %#lx\n",
+                    accesses[i], classes[j], indexes[k],
+                    status, expected);
+
+                if (expected != STATUS_SUCCESS)
+                    ok(length == 0xdeadbeef,
+                        "Unexpected length %#lx\n", length);
+            }
+
+            length = 0xdeadbeef;
+
+            status = pNtQueryKey(
+                key, classes[j], buffer.data, 1, &length);
+
+            if ((accesses[i] & KEY_QUERY_VALUE) ||
+                classes[j] == KeyNameInformation)
+                expected = STATUS_BUFFER_TOO_SMALL;
+            else
+                expected = STATUS_ACCESS_DENIED;
+
+            ok(status == expected,
+                "Small buffer access=%#lx, class=%u: "
+                "got %#lx, expected %#lx\n",
+                accesses[i], classes[j], status, expected);
+
+            if (expected == STATUS_ACCESS_DENIED)
+                ok(length == 0xdeadbeef,
+                    "Unexpected length %#lx\n", length);
+            else
+                ok(length > 1 && length != 0xdeadbeef,
+                    "Unexpected required length %#lx\n", length);
+        }
+
+        length = 0xdeadbeef;
+
+        status = pNtQueryKey(
+            key, (KEY_INFORMATION_CLASS)0x7fffffff,
+            buffer.data, sizeof(buffer.data), &length);
+
+        ok(status == STATUS_INVALID_PARAMETER,
+            "Invalid class: got %#lx\n", status);
+        ok(length == 0xdeadbeef,
+            "Unexpected length %#lx\n", length);
+
+        status = pNtClose(key);
+        ok(status == STATUS_SUCCESS,
+            "NtClose returned %#lx\n", status);
+        if (!status) closed_key = key;
+    }
+
+    for (j = 0; j < ARRAY_SIZE(classes); j++)
+    {
+        if (closed_key)
+        {
+            length = 0xdeadbeef;
+
+            status = pNtQueryKey(
+                closed_key, classes[j], buffer.data,
+                sizeof(buffer.data), &length);
+
+            ok(status == STATUS_INVALID_HANDLE,
+            "Closed handle class=%u: got %#lx\n",
+            classes[j], status);
+
+            ok(length == 0xdeadbeef,
+            "Unexpected length %#lx\n", length);
+        }
+
+        /* Test NULL handle independently. */
+        length = 0xdeadbeef;
+
+        status = pNtQueryKey(
+            NULL, classes[j], buffer.data,
+            sizeof(buffer.data), &length);
+
+        ok(status == STATUS_INVALID_HANDLE,
+        "NULL handle class=%u: got %#lx\n",
+        classes[j], status);
+
+        ok(length == 0xdeadbeef,
+        "Unexpected length %#lx\n", length);
+    }
+
+    if (disposition == REG_CREATED_NEW_KEY)
+    {
+        status = pNtDeleteKey(child);
+        ok(status == STATUS_SUCCESS,
+           "NtDeleteKey returned %#lx\n", status);
+    }
+
+    pNtClose(child);
+}
+
+static void test_NtQueryKey_access(void)
+{
+    static const struct
+    {
+        ACCESS_MASK access;
+        BOOL can_query;
+    } tests[] =
+    {
+        {KEY_READ,               TRUE},
+        {KEY_QUERY_VALUE,        TRUE},
+        {KEY_ENUMERATE_SUB_KEYS, FALSE},
+        {KEY_SET_VALUE,          FALSE},
+        {KEY_NOTIFY,             FALSE},
+        {READ_CONTROL,           FALSE},
+        {MAXIMUM_ALLOWED,        TRUE}
+    };
+
+    static const KEY_INFORMATION_CLASS classes[] =
+    {
+        KeyBasicInformation,
+        KeyNodeInformation,
+        KeyFullInformation,
+        KeyNameInformation,
+        KeyCachedInformation
+    };
+
+    union
+    {
+        ULONGLONG align;
+        BYTE data[2048];
+    } buffer;
+
+    BYTE original[sizeof(buffer.data)];
+    OBJECT_ATTRIBUTES attr;
+    HANDLE root, key;
+    NTSTATUS status, expected;
+    ULONG disposition, length;
+    unsigned int i, j;
+
+    InitializeObjectAttributes(&attr, &winetestpath, 0, NULL, NULL);
+
+    status = pNtCreateKey(&root, KEY_ALL_ACCESS, &attr,
+                          0, NULL, 0, &disposition);
+    ok(status == STATUS_SUCCESS,
+       "NtCreateKey returned %#lx\n", status);
+    if (status) return;
+
+    memset(original, 0xcc, sizeof(original));
+
+    for (i = 0; i < ARRAY_SIZE(tests); i++)
+    {
+        status = pNtOpenKey(&key, tests[i].access, &attr);
+        ok(status == STATUS_SUCCESS,
+           "Access %#lx: NtOpenKey returned %#lx\n",
+           tests[i].access, status);
+        if (status) continue;
+
+        for (j = 0; j < ARRAY_SIZE(classes); j++)
+        {
+            expected = tests[i].can_query ||
+                       classes[j] == KeyNameInformation
+                       ? STATUS_SUCCESS : STATUS_ACCESS_DENIED;
+
+            memset(buffer.data, 0xcc, sizeof(buffer.data));
+            length = 0xdeadbeef;
+
+            status = pNtQueryKey(key, classes[j], buffer.data,
+                                 sizeof(buffer.data), &length);
+
+            ok(status == expected,
+               "Access %#lx, class %u: got %#lx, expected %#lx\n",
+               tests[i].access, classes[j], status, expected);
+
+            if (expected == STATUS_ACCESS_DENIED)
+            {
+                ok(length == 0xdeadbeef,
+                "Access %#lx, class %u: unexpected length %#lx\n",
+                tests[i].access, classes[j], length);
+
+                ok(!memcmp(buffer.data, original, sizeof(original)),
+                "Access %#lx, class %u: output buffer was modified\n",
+                tests[i].access, classes[j]);
+            }
+        }
+
+        pNtClose(key);
+    }
+
+    test_NtQueryKey_access_edges(root, &attr);
+
+    if (disposition == REG_CREATED_NEW_KEY)
+    {
+        status = pNtDeleteKey(root);
+        ok(status == STATUS_SUCCESS,
+           "NtDeleteKey returned %#lx\n", status);
+    }
+
+    pNtClose(root);
+}
+
 static void test_notify(void)
 {
     OBJECT_ATTRIBUTES attr;
@@ -3174,6 +3452,7 @@ START_TEST(reg)
     test_RtlpNtQueryValueKey();
     test_NtFlushKey();
     test_NtQueryKey();
+    test_NtQueryKey_access();
     test_NtQueryLicenseKey();
     test_NtQueryValueKey();
     test_long_value_name();

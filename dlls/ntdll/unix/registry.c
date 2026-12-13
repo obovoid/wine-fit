@@ -355,11 +355,11 @@ static NTSTATUS enumerate_key( HANDLE handle, int index, KEY_INFORMATION_CLASS i
  *              NtEnumerateKey  (NTDLL.@)
  */
 NTSTATUS WINAPI NtEnumerateKey( HANDLE handle, ULONG index, KEY_INFORMATION_CLASS info_class,
-                                void *info, DWORD length, DWORD *result_len )
+                               void *info, DWORD length, DWORD *result_len )
 {
-    /* -1 means query key, so avoid it here */
-    if (index == (ULONG)-1) return STATUS_NO_MORE_ENTRIES;
-    return enumerate_key( handle, index, info_class, info, length, result_len );
+    /* -1 is reserved for NtQueryKey requests. */
+    return enumerate_key( handle, index == (ULONG)-1 ? -2 : (int)index,
+                          info_class, info, length, result_len );
 }
 
 
