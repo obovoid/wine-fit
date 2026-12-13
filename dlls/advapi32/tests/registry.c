@@ -3380,6 +3380,246 @@ static void test_redirection(void)
     RegCloseKey( key32 );
 }
 
+static void test_user_classes_relative_view(const WCHAR *path)
+{
+    static const REGSAM views[] =
+    {
+        KEY_WOW64_32KEY,
+        KEY_WOW64_64KEY
+    };
+
+    HKEY parent, key;
+    DWORD data, size, type, expected;
+    unsigned int i;
+    LONG ret;
+
+    for (i = 0; i < ARRAY_SIZE(views); i++)
+    {
+        expected = i ? 64 : 32;
+
+        winetest_push_context("Relative view %#lx", views[i]);
+
+        ret = RegOpenKeyExW(
+            HKEY_CURRENT_USER, L"Software\\Classes",
+            0, KEY_READ | views[i], &parent);
+
+        ok(!ret, "Open parent failed: %ld\n", ret);
+        if (!ret)
+        {
+            ret = RegOpenKeyExW(
+                parent, path, 0, KEY_QUERY_VALUE, &key);
+
+            ok(!ret, "Open relative key failed: %ld\n", ret);
+            if (!ret)
+            {
+                data = 0xdeadbeef;
+                type = 0;
+                size = sizeof(data);
+
+                ret = RegQueryValueExW(
+                    key, L"value", NULL, &type,
+                    (BYTE *)&data, &size);
+
+                ok(!ret && type == REG_DWORD &&
+                   size == sizeof(data),
+                   "Unexpected value: ret %ld, type %lu, size %lu\n",
+                   ret, type, size);
+
+                if (!ret && type == REG_DWORD &&
+                    size == sizeof(data))
+                {
+                    todo_wine_if(expected != ptr_size)
+                    ok(data == expected,
+                       "Got value %lu, expected %lu\n",
+                       data, expected);
+                }
+
+                RegCloseKey(key);
+            }
+
+            RegCloseKey(parent);
+        }
+
+        winetest_pop_context();
+    }
+}
+
+static void test_user_classes_redirection(void)
+{
+    static const struct
+    {
+        const WCHAR *name;
+        BOOL redirected;
+    }
+    categories[] =
+    {
+        {L"CLSID", TRUE},
+        {L"DirectShow", TRUE},
+        {L"Interface", TRUE},
+        {L"Media Type", TRUE},
+        {L"MediaFoundation", TRUE},
+        {L"AppID", FALSE},
+        {L"Protocols", FALSE},
+        {L"TypeLib", FALSE},
+        {L"WineTest.SharedClasses", FALSE}
+    };
+
+    static const REGSAM views[] =
+    {
+        KEY_WOW64_32KEY,
+        KEY_WOW64_64KEY,
+        0
+    };
+
+    static const WCHAR child[] = L"WineTest.ViewProbe";
+
+    HKEY parents[2], keys[2], key;
+    BOOL parent_created[2], key_created[2];
+    WCHAR path[256];
+    DWORD disposition, expected, data, size, type;
+    unsigned int i, j;
+    LONG ret;
+
+    if (!has_wow64())
+    {
+        win_skip("WoW64 registry views are not available\n");
+        return;
+    }
+
+    for (i = 0; i < ARRAY_SIZE(categories); i++)
+    {
+        memset(parents, 0, sizeof(parents));
+        memset(keys, 0, sizeof(keys));
+        memset(parent_created, 0, sizeof(parent_created));
+        memset(key_created, 0, sizeof(key_created));
+
+        winetest_push_context("%s",
+                              wine_dbgstr_w(categories[i].name));
+
+        lstrcpyW(path, L"Software\\Classes\\");
+        lstrcatW(path, categories[i].name);
+
+        for (j = 0; j < 2; j++)
+        {
+            ret = RegCreateKeyExW(
+                HKEY_CURRENT_USER, path, 0, NULL, 0,
+                KEY_READ | KEY_WRITE | DELETE | views[j],
+                NULL, &parents[j], &disposition);
+
+            ok(!ret, "Create parent failed: %ld\n", ret);
+            if (ret) goto cleanup;
+
+            parent_created[j] =
+                disposition == REG_CREATED_NEW_KEY;
+
+            ret = RegCreateKeyExW(
+                parents[j], child, 0, NULL, 0,
+                KEY_READ | KEY_WRITE | DELETE | views[j],
+                NULL, &keys[j], &disposition);
+
+            ok(!ret, "Create child failed: %ld\n", ret);
+            if (ret) goto cleanup;
+
+            key_created[j] =
+                disposition == REG_CREATED_NEW_KEY;
+
+            expected = !j || categories[i].redirected
+                ? REG_CREATED_NEW_KEY
+                : REG_OPENED_EXISTING_KEY;
+
+            ok(disposition == expected,
+               "View %#lx: disposition %lu, expected %lu\n",
+               views[j], disposition, expected);
+
+            if (!j && !key_created[j])
+                goto cleanup;
+
+            if (key_created[j])
+            {
+                data = j ? 64 : 32;
+
+                ret = RegSetValueExW(
+                    keys[j], L"value", 0, REG_DWORD,
+                    (const BYTE *)&data, sizeof(data));
+
+                ok(!ret, "Set value failed: %ld\n", ret);
+                if (ret) goto cleanup;
+            }
+        }
+
+        lstrcatW(path, L"\\");
+        lstrcatW(path, child);
+
+        /* Check both explicit views and the process default. */
+        for (j = 0; j < ARRAY_SIZE(views); j++)
+        {
+            expected = categories[i].redirected
+                ? (j == 2 ? ptr_size : (j ? 64 : 32))
+                : 32;
+
+            ret = RegOpenKeyExW(
+                HKEY_CURRENT_USER, path, 0,
+                KEY_QUERY_VALUE | views[j], &key);
+
+            ok(!ret, "Open view %#lx failed: %ld\n",
+               views[j], ret);
+
+            if (ret) continue;
+
+            data = 0xdeadbeef;
+            type = 0;
+            size = sizeof(data);
+
+            ret = RegQueryValueExW(
+                key, L"value", NULL, &type,
+                (BYTE *)&data, &size);
+
+            ok(!ret && type == REG_DWORD &&
+               size == sizeof(data) && data == expected,
+               "View %#lx: ret %ld, type %lu, size %lu, "
+               "data %lu, expected %lu\n",
+               views[j], ret, type, size, data, expected);
+
+            RegCloseKey(key);
+        }
+
+    /* Relative opens without explicit view flags should inherit
+        * the registry view of the parent handle. */
+    if (!i && key_created[0] && key_created[1])
+        test_user_classes_relative_view(
+            path + lstrlenW(L"Software\\Classes\\"));
+
+cleanup:
+        for (j = 0; j < 2; j++)
+        {
+            if (!keys[j]) continue;
+
+            if (key_created[j])
+            {
+                ret = RegDeleteKeyW(keys[j], L"");
+                ok(!ret, "Delete child failed: %ld\n", ret);
+            }
+
+            RegCloseKey(keys[j]);
+        }
+
+        for (j = 0; j < 2; j++)
+        {
+            if (!parents[j]) continue;
+
+            if (parent_created[j])
+            {
+                ret = RegDeleteKeyW(parents[j], L"");
+                ok(!ret, "Delete parent failed: %ld\n", ret);
+            }
+
+            RegCloseKey(parents[j]);
+        }
+
+        winetest_pop_context();
+    }
+}
+
 static void test_classesroot(void)
 {
     HKEY hkey, hklm, hkcr, hkeysub1, hklmsub1, hkcrsub1, hklmsub2, hkcrsub2;
@@ -5177,6 +5417,7 @@ START_TEST(registry)
     test_multistring_termination();
     test_symlinks();
     test_redirection();
+    test_user_classes_redirection();
     test_classesroot();
     test_classesroot_enum();
     test_classesroot_mask();
